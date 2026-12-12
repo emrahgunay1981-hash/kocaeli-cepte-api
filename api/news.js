@@ -367,26 +367,36 @@ async function getNews() {
   const rawItems = feedResults.flat();
 
   // ======================================
-  // ÖNCE TEKİLLEŞTİR VE TARİHE GÖRE SIRALA
+  // TARİHE GÖRE SIRALA, SONRA BENZER BAŞLIKLARI ELE
+  // Farklı sitelerin aynı haberi biraz farklı başlıkla
+  // yayınlaması durumunda en yeni olan kalır, diğerleri atılır.
   // (görsel çözme adımı, gerçekten en üstte
-  // görünecek haberleri hedeflesin diye bu
-  // sıralama görsel aramadan ÖNCE yapılıyor)
+  // görünecek haberleri hedeflesin diye bu işlem
+  // görsel aramadan ÖNCE yapılıyor)
   // ======================================
 
-  const seen = new Set();
-  const googleItems = rawItems.filter(item => {
-    if (isBlockedItem(item)) return false;
-    const key = item.title.toLowerCase().replace(/[^a-z0-9çğıöşü\s]/gi, "").replace(/\s+/g, " ").trim();
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  const sortedItems = rawItems
+    .filter(item => !isBlockedItem(item))
+    .sort((a, b) => new Date(b.pubDate || 0) - new Date(a.pubDate || 0));
 
-  googleItems.sort((a, b) => {
-    const dateA = new Date(a.pubDate || 0).getTime();
-    const dateB = new Date(b.pubDate || 0).getTime();
-    return dateB - dateA;
-  });
+  const googleItems = [];
+  const keptWords = [];
+  for (const item of sortedItems) {
+    const words = new Set(titleWords(item.title));
+    let duplicate = false;
+    for (const other of keptWords) {
+      const common = [...words].filter(w => other.has(w)).length;
+      const smaller = Math.min(words.size, other.size);
+      if (common >= 3 && smaller > 0 && common / smaller >= 0.6) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) {
+      googleItems.push(item);
+      keptWords.push(words);
+    }
+  }
 
   // ======================================
   // GOOGLE NEWS LİNKLERİNİ GERÇEK ADRESE ÇÖZ
@@ -461,4 +471,4 @@ export default async function handler(req, res) {
       items: []
     });
   }
-  }
+    }
