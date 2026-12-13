@@ -248,6 +248,40 @@ async function getImageFromUrl(url, title) {
 }
 
 // ==========================================
+// AYNI HABERİ TEKİLLEŞTİR (BENZER BAŞLIK KONTROLÜ)
+// ==========================================
+// Farklı ajanslar aynı haberi farklı başlıkla yayınlıyor.
+// Başlıktaki kaynak adı atılır, kelimeler köküne (ilk 5 harf) indirilir,
+// çok genel kelimeler (şüpheli, tutuklandı, ilçe adları, ajans adları)
+// sayılmaz. Geriye kalan kökler yeterince örtüşüyorsa haber tekrar sayılır.
+
+const STOP_STEMS = new Set([
+  "kocae", "izmit", "gebze", "derin", "körfe", "gölcü", "darıc", "çayır",
+  "karte", "karam", "kandı", "başis", "dilov", "kören",
+  "şüphe", "tutuk", "ilişk", "yakal", "gözal", "alınd", "yaşın",
+  "haber", "ajans", "ihlas", "demir", "sonra", "açıkl"
+]);
+
+function stripSource(title) {
+  let t = String(title || "");
+  for (let i = 0; i < 3; i++) {
+    const next = t.replace(/\s[-–—|]\s[^-–—|]*$/, "");
+    if (next === t) break;
+    t = next;
+  }
+  return t;
+}
+
+function titleStems(title) {
+  const stems = new Set();
+  for (const w of titleWords(stripSource(title))) {
+    const s = w.slice(0, 5);
+    if (!STOP_STEMS.has(s)) stems.add(s);
+  }
+  return stems;
+}
+
+// ==========================================
 // HABERLERİ AL
 // ==========================================
 
@@ -367,12 +401,10 @@ async function getNews() {
   const rawItems = feedResults.flat();
 
   // ======================================
-  // TARİHE GÖRE SIRALA, SONRA BENZER BAŞLIKLARI ELE
-  // Farklı sitelerin aynı haberi biraz farklı başlıkla
-  // yayınlaması durumunda en yeni olan kalır, diğerleri atılır.
-  // (görsel çözme adımı, gerçekten en üstte
-  // görünecek haberleri hedeflesin diye bu işlem
-  // görsel aramadan ÖNCE yapılıyor)
+  // TARİHE GÖRE SIRALA, SONRA TEKRAR HABERLERİ ELE
+  // En yeni haber kalır, aynı haberin diğer ajanslardaki
+  // kopyaları atılır. (Görsel çözme adımı en üstte görünecek
+  // haberleri hedeflesin diye bu işlem görselden ÖNCE yapılır.)
   // ======================================
 
   const sortedItems = rawItems
@@ -380,21 +412,28 @@ async function getNews() {
     .sort((a, b) => new Date(b.pubDate || 0) - new Date(a.pubDate || 0));
 
   const googleItems = [];
-  const keptWords = [];
+  const keptStems = [];
+  const seenTitles = new Set();
+
   for (const item of sortedItems) {
-    const words = new Set(titleWords(item.title));
+    const exactKey = item.title.toLowerCase().replace(/[^a-z0-9çğıöşü\s]/gi, "").replace(/\s+/g, " ").trim();
+    if (seenTitles.has(exactKey)) continue;
+
+    const stems = titleStems(item.title);
     let duplicate = false;
-    for (const other of keptWords) {
-      const common = [...words].filter(w => other.has(w)).length;
-      const smaller = Math.min(words.size, other.size);
-      if (common >= 3 && smaller > 0 && common / smaller >= 0.6) {
+    for (const other of keptStems) {
+      const common = [...stems].filter(s => other.has(s)).length;
+      const smaller = Math.min(stems.size, other.size);
+      if (common >= 2 && smaller > 0 && common / smaller >= 0.6) {
         duplicate = true;
         break;
       }
     }
+
     if (!duplicate) {
+      seenTitles.add(exactKey);
       googleItems.push(item);
-      keptWords.push(words);
+      keptStems.push(stems);
     }
   }
 
@@ -471,4 +510,4 @@ export default async function handler(req, res) {
       items: []
     });
   }
-    }
+}
