@@ -1,6 +1,12 @@
 // api/eczaneler.js
 
-const SOURCE_URL = "https://www.fanatik.com.tr/nobetci-eczaneler/kocaeli/";
+// Aynı şablonu kullanan siteler. Hepsi aynı anda okunur;
+// listesi dolu olan ilk kaynak (sıraya göre) kullanılır.
+const SOURCES = [
+  { name: "Gazete Vatan", url: "https://www.gazetevatan.com/nobetci-eczaneler/kocaeli/" },
+  { name: "Fanatik", url: "https://www.fanatik.com.tr/nobetci-eczaneler/kocaeli/" },
+  { name: "Posta", url: "https://www.posta.com.tr/nobetci-eczaneler/kocaeli/" }
+];
 
 const DISTRICTS = [
   "Başiskele", "Çayırova", "Darıca", "Derince", "Dilovası",
@@ -8,6 +14,10 @@ const DISTRICTS = [
 ];
 
 const PHONE_SOURCE = "0?\\s*\\(?(?:262|5\\d{2})\\)?[\\s.-]*\\d{3}[\\s.-]*\\d{2}[\\s.-]*\\d{2}";
+
+// Sonuçlar 10 dakika bellekte tutulur
+const CACHE_TTL_MS = 10 * 60 * 1000;
+let cache = { data: null, at: 0 };
 
 function cleanText(text) {
   if (!text) return "";
@@ -66,17 +76,36 @@ function extractName(raw) {
   return s.trim();
 }
 
-function parsePharmacies(html) {
+// Her ilçenin ilk eczanesinde ilçe başlığı ("Çayırova") ada karışabiliyor.
+// Örn. "Çayırova Zeynep Eczanesi" -> "Zeynep Eczanesi"
+function stripDistrictHeading(name, district) {
+  const n = normalize(name);
+  const d = normalize(district);
+  if (n.startsWith(d + " ")) {
+    const rest = name.slice(district.length + 1).trim();
+    if (rest && normalize(rest) !== "eczanesi") return rest;
+  }
+  return name;
+}
+
+function parsePharmacies(html, sourceName) {
   const text = cleanText(html);
   const districtPattern = DISTRICTS.join("|");
-  // Sitede her eczane "... Eczanesi Kocaeli / <İlçe>" kalıbıyla başlıyor, ardından "Adres:" ve "Telefon:" geliyor.
+  // Her eczane "... Eczanesi Kocaeli / <İlçe>" kalıbıyla başlıyor, ardından "Adres:" ve "Telefon:" geliyor.
   const anchorRegex = new RegExp("([^:]{2,60}?Eczanesi)\\s*Kocaeli\\s*/\\s*(" + districtPattern + ")", "g");
 
   const anchors = [];
   let m;
+  let lastDistrict = "";
   while ((m = anchorRegex.exec(text)) !== null) {
-    const name = extractName(m[1]);
+    let name = extractName(m[1]);
     if (!name) continue;
+
+    if (normalize(lastDistrict) !== normalize(m[2])) {
+      name = stripDistrictHeading(name, m[2]);
+    }
+    lastDistrict = m[2];
+
     // Adın metindeki gerçek başlangıcı: önceki eczanenin telefonu önceki blokta kalsın
     const realStart = m.index + (m[1].length - name.length);
     anchors.push({
@@ -107,7 +136,7 @@ function parsePharmacies(html) {
       address: address || current.district + ", Kocaeli",
       phone,
       map: getMapLink(address || current.district),
-      source: "Fanatik"
+      source: sourceName
     });
   }
 
@@ -120,12 +149,12 @@ function parsePharmacies(html) {
   });
 }
 
-export default async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  try {
-    const requestedDistrict = typeof req.query?.district === "string" ? req.query.district.trim() : "";
+async function fetchSource(source) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 7000);
 
-    const response = await fetch(SOURCE_URL, {
+  try {
+    const response = await fetch(source.url, {
       method: "GET",
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
@@ -135,21 +164,57 @@ export default async function handler(req, res) {
         "Cache-Control": "no-cache"
       },
       redirect: "follow",
-      cache: "no-store"
+      cache: "no-store",
+      signal: controller.signal
     });
 
-    if (!response.ok) throw new Error("Kaynak sayfaya ulaşılamadı: " + response.status);
+    if (!response.ok) throw new Error("HTTP " + response.status);
 
     const html = await response.text();
-    if (!html || html.length < 1000) throw new Error("Kaynak sayfa boş veya eksik geldi.");
+    if (!html || html.length < 1000) throw new Error("sayfa boş geldi");
 
-    let pharmacies = parsePharmacies(html);
+    return parsePharmacies(html, source.name);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function loadPharmacies() {
+  if (cache.data && Date.now() - cache.at < CACHE_TTL_MS) return cache.data;
+
+  const results = await Promise.allSettled(SOURCES.map(fetchSource));
+  const notes = [];
+
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    if (r.status === "fulfilled" && r.value.length > 0) {
+      const data = { pharmacies: r.value, notes };
+      cache = { data, at: Date.now() };
+      return data;
+    }
+    notes.push(
+      SOURCES[i].name + ": " +
+      (r.status === "rejected" ? r.reason.message : "liste boş")
+    );
+  }
+
+  // Hiçbir kaynakta liste yok: boş döner (önbelleğe alınmaz)
+  return { pharmacies: [], notes };
+}
+
+export default async function handler(req, res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  try {
+    const requestedDistrict = typeof req.query?.district === "string" ? req.query.district.trim() : "";
+
+    const loaded = await loadPharmacies();
+    let pharmacies = loaded.pharmacies;
 
     if (requestedDistrict) {
       pharmacies = pharmacies.filter(p => normalize(p.district) === normalize(requestedDistrict));
     }
 
-    res.status(200).json({ success: true, data: pharmacies });
+    res.status(200).json({ success: true, data: pharmacies, notes: loaded.notes });
   } catch (error) {
     console.error(error);
     res.status(500).json({ success: false, error: error.message });
