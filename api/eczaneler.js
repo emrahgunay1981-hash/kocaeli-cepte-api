@@ -1,11 +1,12 @@
 // api/eczaneler.js
 
-// Aynı şablonu kullanan siteler. Hepsi aynı anda okunur;
-// listesi dolu olan ilk kaynak (sıraya göre) kullanılır.
+// Kaynaklar aynı anda okunur; listesi dolu olan ilk kaynak (sıraya göre) kullanılır.
+// parser: "haberturk" -> Habertürk düzeni, "demiroren" -> Vatan / Fanatik / Posta düzeni
 const SOURCES = [
-  { name: "Gazete Vatan", url: "https://www.gazetevatan.com/nobetci-eczaneler/kocaeli/" },
-  { name: "Fanatik", url: "https://www.fanatik.com.tr/nobetci-eczaneler/kocaeli/" },
-  { name: "Posta", url: "https://www.posta.com.tr/nobetci-eczaneler/kocaeli/" }
+  { name: "Habertürk", url: "https://www.haberturk.com/nobetci-eczaneler/kocaeli", parser: "haberturk" },
+  { name: "Gazete Vatan", url: "https://www.gazetevatan.com/nobetci-eczaneler/kocaeli/", parser: "demiroren" },
+  { name: "Fanatik", url: "https://www.fanatik.com.tr/nobetci-eczaneler/kocaeli/", parser: "demiroren" },
+  { name: "Posta", url: "https://www.posta.com.tr/nobetci-eczaneler/kocaeli/", parser: "demiroren" }
 ];
 
 const DISTRICTS = [
@@ -53,6 +54,20 @@ function getMapLink(address) {
   return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(address + ", Kocaeli");
 }
 
+function dedupe(list) {
+  const seen = new Set();
+  return list.filter(pharmacy => {
+    const key = normalize(pharmacy.name) + "|" + normalize(pharmacy.district);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// ==========================================
+// VATAN / FANATİK / POSTA DÜZENİ
+// ==========================================
+
 // Yakalanan ham metinden sadece eczane adını ayıklar.
 // Önceki eczanenin telefonu, "Pazar sabahına kadar." gibi cümleler ve
 // küçük harfle başlayan artıklar temizlenir.
@@ -88,7 +103,7 @@ function stripDistrictHeading(name, district) {
   return name;
 }
 
-function parsePharmacies(html, sourceName) {
+function parseDemiroren(html, sourceName) {
   const text = cleanText(html);
   const districtPattern = DISTRICTS.join("|");
   // Her eczane "... Eczanesi Kocaeli / <İlçe>" kalıbıyla başlıyor, ardından "Adres:" ve "Telefon:" geliyor.
@@ -140,14 +155,49 @@ function parsePharmacies(html, sourceName) {
     });
   }
 
-  const seen = new Set();
-  return pharmacies.filter(pharmacy => {
-    const key = normalize(pharmacy.name) + "|" + normalize(pharmacy.district);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  return dedupe(pharmacies);
 }
+
+// ==========================================
+// HABERTÜRK DÜZENİ
+// ==========================================
+// Her eczane şöyle yazılıyor:
+// "Kocaeli/İzmit  Özlem Eczanesi  Adres: ...  Telefon: 0(262)322-55-04"
+
+function parseHaberturk(html, sourceName) {
+  const text = cleanText(html);
+  const districtPattern = DISTRICTS.join("|");
+  const re = new RegExp(
+    "Kocaeli\\s*/\\s*(" + districtPattern + ")\\s+([^:]{2,80}?)\\s*Adres:\\s*([\\s\\S]*?)\\s*Telefon:\\s*(" + PHONE_SOURCE + ")",
+    "g"
+  );
+
+  const pharmacies = [];
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const district = m[1];
+    const name = m[2].trim();
+    if (!name) continue;
+
+    const address = cleanText(m[3]).replace(/[»«]+/g, "").trim();
+    const phone = m[4].replace(/\s+/g, " ").trim();
+
+    pharmacies.push({
+      name,
+      district,
+      address: address || district + ", Kocaeli",
+      phone,
+      map: getMapLink(address || district),
+      source: sourceName
+    });
+  }
+
+  return dedupe(pharmacies);
+}
+
+// ==========================================
+// KAYNAKLARI OKU
+// ==========================================
 
 async function fetchSource(source) {
   const controller = new AbortController();
@@ -173,7 +223,9 @@ async function fetchSource(source) {
     const html = await response.text();
     if (!html || html.length < 1000) throw new Error("sayfa boş geldi");
 
-    return parsePharmacies(html, source.name);
+    return source.parser === "haberturk"
+      ? parseHaberturk(html, source.name)
+      : parseDemiroren(html, source.name);
   } finally {
     clearTimeout(timeout);
   }
